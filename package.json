@@ -1,0 +1,59 @@
+{
+  "name": "to-task-organizer",
+  "productName": "TO",
+  "version": "1.0.0",
+  "private": true,
+  "main": "main.js",
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.8.0",
+    "imapflow": "2.12.2",
+    "mailparser": "3.15.0"
+  },
+  "description": "TO – Task Organizer: your tasks, university, work and messages in one calm place. Everything stays on your computer.",
+  "author": "Katarzyna Frąckowiak",
+  "devDependencies": {
+    "electron": "45.5.0",
+    "electron-builder": "26.18.0"
+  },
+  "scripts": {
+    "start": "electron .",
+    "dist:mac": "electron-builder --mac dmg --universal",
+    "dist:win": "electron-builder --win nsis --x64"
+  },
+  "build": {
+    "appId": "app.task-organizer.to",
+    "productName": "TO",
+    "copyright": "Katarzyna Frąckowiak",
+    "files": [
+      "main.js",
+      "preload.js",
+      "package.json",
+      "ikony/**",
+      "web/**"
+    ],
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "mac": {
+      "category": "public.app-category.productivity",
+      "icon": "build/icon.icns",
+      "identity": null,
+      "target": [
+        "dmg"
+      ],
+      "artifactName": "TO-${version}-${arch}.${ext}"
+    },
+    "win": {
+      "icon": "build/icon.png",
+      "target": [
+        "nsis"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "TO-Setup-${version}.${ext}"
+    }
+  }
+}
