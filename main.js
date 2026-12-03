@@ -42,18 +42,50 @@ async function ws(fn, args = {}) {
 const opt = async (fn, args, zapas) => { try { return await ws(fn, args); } catch (e) { if (e.code === 'invalidtoken' || e.code === 'not-connected') throw e; return zapas; } };
 const czysty = h => String(h || '').replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/\s+/g, ' ').trim();
 
-ipcMain.handle('moodle:status', () => ({ connected: !!wczytajToken(), site: MOODLE.site }));
-ipcMain.handle('moodle:setSite', (e, adres) => {   // only an https address; another site means the old key is deleted
-  let u; try { u = new URL(String(adres || '').trim()); } catch (err) { return { ok: false, error: 'This is not a web address.' }; }
-  if (u.protocol !== 'https:') return { ok: false, error: 'The address must start with https://.' };
-  let p = u.pathname.replace(/\/(login|my|course|admin)(\/.*)?$/, '').replace(/\/(index\.php)?$/, '');
-  const site = u.origin + p;
-  if (site !== MOODLE.site) usunToken();
-  MOODLE.site = site; try { fs.writeFileSync(sitePath(), site, { mode: 0o600 }); } catch (err) {}
-  return { ok: true, site };
+const loginPath = () => path.join(app.getPath('userData'), 'moodle-login.txt');   // 3.12: 'app' = username and password, 'browser' = university sign-in page
+try { MOODLE.login = fs.readFileSync(loginPath(), 'utf8').trim(); } catch (e) {}
+ipcMain.handle('moodle:status', () => ({ connected: !!wczytajToken(), site: MOODLE.site, login: MOODLE.login || 'browser' }));
+/* 3.12: the address is checked before it is saved – TO asks the Moodle itself (public, no sign-in) for its name and whether it lets apps in.
+   "moodle.uni.edu" is fine too (https:// is added); the address Moodle gives back (wwwroot) is the one saved. Errors in plain words, EN/PL/UK. */
+const T3 = (j, en, pl, uk) => j === 'pl' ? pl : j === 'uk' ? uk : en;
+async function moodleZnajdz(adres, j) {
+  let a = String(adres || '').trim().replace(/^http:\/\//i, 'https://'); if (a && !/^[a-z]+:\/\//i.test(a)) a = 'https://' + a;
+  let u; try { u = new URL(a); } catch (err) { return { ok: false, error: T3(j, 'This is not a web address. Copy it from the top bar of your browser when Moodle is open.', 'To nie jest adres strony. Skopiuj go z paska u góry przeglądarki, kiedy masz otwarte Moodle.', 'Це не адреса сторінки. Скопіюйте її з рядка вгорі браузера, коли відкрито Moodle.') }; }
+  if (u.protocol !== 'https:' || !/\./.test(u.hostname)) return { ok: false, error: T3(j, 'This is not a web address. Copy it from the top bar of your browser when Moodle is open.', 'To nie jest adres strony. Skopiuj go z paska u góry przeglądarki, kiedy masz otwarte Moodle.', 'Це не адреса сторінки. Скопіюйте її з рядка вгорі браузера, коли відкрито Moodle.') };
+  const p = u.pathname.replace(/\/(login|my|course|admin|mod|user|calendar|message)(\/.*)?$/, '').replace(/\/(index\.php)?$/, '');
+  let site = u.origin + p, cfg = null;
+  try {
+    const r = await net.fetch(site + '/lib/ajax/service-nologin.php?args=' + encodeURIComponent(JSON.stringify([{ index: 0, methodname: 'tool_mobile_get_public_config', args: [] }])), { headers: { Accept: 'application/json' } });
+    const t = await r.text(); let x = null; try { x = JSON.parse(t); } catch (err) {}
+    if (!Array.isArray(x)) return { ok: false, error: T3(j, 'This address does not look like a Moodle. Open your Moodle in the browser and copy the address from the top bar.', 'Pod tym adresem nie ma Moodle. Otwórz swoje Moodle w przeglądarce i skopiuj adres z paska u góry.', 'За цією адресою немає Moodle. Відкрийте свій Moodle у браузері й скопіюйте адресу з рядка вгорі.') };
+    cfg = x[0] && !x[0].error ? x[0].data : null;
+  } catch (err) { return { ok: false, error: T3(j, 'TO could not reach this address. Check the internet, and check that the address opens in your browser.', 'TO nie może połączyć się z tym adresem. Sprawdź internet i to, czy adres otwiera się w przeglądarce.', 'TO не може зʼєднатися з цією адресою. Перевірте інтернет і чи відкривається адреса в браузері.') }; }
+  if (cfg && cfg.enablemobilewebservice === 0) return { ok: false, error: T3(j, 'Your university has turned off access for apps in its Moodle, so TO cannot connect. You can ask your university’s IT to turn on “mobile web services” (the official Moodle app needs the same).', 'Twoja uczelnia wyłączyła w Moodle dostęp dla aplikacji, więc TO nie może się połączyć. Możesz poprosić dział IT uczelni o włączenie „mobile web services” (oficjalna aplikacja Moodle potrzebuje tego samego).', 'Ваш університет вимкнув у Moodle доступ для застосунків, тож TO не може підключитися. Можна попросити ІТ-відділ увімкнути «mobile web services» (офіційний застосунок Moodle потребує того самого).') };
+  if (cfg && cfg.wwwroot && /^https:\/\//.test(cfg.wwwroot)) site = cfg.wwwroot.replace(/\/$/, '');
+  return { ok: true, site, name: cfg && cfg.sitename ? czysty(cfg.sitename) : '', login: cfg && cfg.typeoflogin === 1 ? 'app' : 'browser' };
+}
+ipcMain.handle('moodle:setSite', async (e, adres, j) => {   // checked first; another site means the old key is deleted
+  const r = await moodleZnajdz(adres, j); if (!r.ok) return r;
+  if (r.site !== MOODLE.site) usunToken();
+  MOODLE.site = r.site; MOODLE.login = r.login; try { fs.writeFileSync(sitePath(), r.site, { mode: 0o600 }); fs.writeFileSync(loginPath(), r.login, { mode: 0o600 }); } catch (err) {}
+  return r;
+});
+/* 3.12: Moodles that sign in "in the app" (typeoflogin 1, no university sign-in page) – the same way as the official Moodle app:
+   username and password go once to this Moodle's /login/token.php over https; TO keeps only the key it gets back, never the password. */
+ipcMain.handle('moodle:login', async (e, { user, pass, j } = {}) => {
+  if (!MOODLE.site) return { ok: false, error: T3(j, 'First type your Moodle address and press Check.', 'Najpierw wpisz adres swojego Moodle i naciśnij Sprawdź.', 'Спершу введіть адресу свого Moodle й натисніть Перевірити.') };
+  user = String(user || '').trim(); pass = String(pass || '');
+  if (!user || !pass) return { ok: false, error: T3(j, 'Type your Moodle username and password.', 'Wpisz login i hasło do Moodle.', 'Введіть логін і пароль до Moodle.') };
+  try {
+    const r = await net.fetch(MOODLE.site + '/login/token.php', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ username: user, password: pass, service: MOODLE.service }).toString() });
+    const x = await r.json();
+    if (x && x.token) { zapiszToken(x.token); return { ok: true }; }
+    if (x && x.errorcode === 'invalidlogin') return { ok: false, error: T3(j, 'Moodle did not accept this username and password. Check both (they are the same as on the website).', 'Moodle nie przyjęło tego loginu i hasła. Sprawdź oba (są takie same jak na stronie).', 'Moodle не прийняв цей логін і пароль. Перевірте обидва (вони такі самі, як на сайті).') };
+    return { ok: false, error: T3(j, 'Moodle said: ', 'Moodle odpowiedziało: ', 'Moodle відповів: ') + czysty((x && (x.error || x.errorcode)) || r.status) };
+  } catch (err) { return { ok: false, error: T3(j, 'No connection to your Moodle. Check the internet and try again.', 'Brak połączenia z Twoim Moodle. Sprawdź internet i spróbuj jeszcze raz.', 'Немає звʼязку з вашим Moodle. Перевірте інтернет і спробуйте ще раз.') }; }
 });
 ipcMain.handle('moodle:disconnect', () => { usunToken(); return { connected: false }; });
-ipcMain.handle('moodle:connect', () => !MOODLE.site ? Promise.resolve({ ok: false, error: 'First type the address of your Moodle (Apps → Moodle).' }) : new Promise(resolve => {
+ipcMain.handle('moodle:connect', () => !MOODLE.site ? Promise.resolve({ ok: false, error: 'First type your Moodle address and press Check.' }) : new Promise(resolve => {
   const passport = crypto.randomBytes(12).toString('hex');
   const url = MOODLE.site + '/admin/tool/mobile/launch.php?service=' + MOODLE.service + '&passport=' + passport + '&urlscheme=moodlemobile';
   let koniec = false;
@@ -124,10 +156,13 @@ const SYSTEM = [
   'Qualification exams, tests and AI interviews on work platforms are theirs alone: the platforms forbid AI help, so do not help solve them. You may help them plan when to do them.',
   'Read the situation: what they are working on, at what stage, and how they like to work. Not every TO feature is on the home screen, so when it clearly fits (not every time, and never pushy), offer one matching feature in one short question that starts like "If you want, I can…": for example a project page with a brief, breaking a task into steps, a time on the day timeline, a smart list, or a reminder. Act only after they say yes.',
   'When they work on a project, a paper or a university task and it would help, offer: "If you want, I can look through free libraries for articles and published work on a similar topic that would add to your project." Search only after they agree, with search_free_papers. Use only legal free sources (OpenAlex, which links open-access copies via Unpaywall, arXiv, PubMed Central, DOAJ and university repositories); never pirate sites.'
+  /* 3.12: the Assistant can guide through connecting apps (same for both versions) */
+  , 'Connecting apps: TO has a Tutorials panel (open_view "tutorials") with a step-by-step guide and its own form for each connection: the Assistant model (open_view "model": a free Gemini key from Google AI Studio, a free private local model with Ollama, or Claude or ChatGPT with a paid API key), Moodle (open_view "moodle": paste the Moodle address, press Check, then sign in) and Gmail (open_view "gmail": turn on 2-Step Verification, then create an app password of 16 letters). When the user asks how to connect something, or when something is not connected and it would clearly help, explain the steps briefly in their language and open the right guide. The <context> says what is connected.',
+  'Keys, passwords and codes are typed only by the user, into TO’s own forms. Never ask for them in the chat; if the user pastes one into the chat, tell them to delete it there (and, for a key, to make a new one) and to use the form instead.'
 ].join('\n');
 let rozmowa = [], rozmowaOAI = [], strumien = null, trwaTura = false, przerwij = false, oaiStop = null;
 function bladDlaNiej(e) {
-  if (e instanceof Anthropic.AuthenticationError) return 'Your Claude key does not work. Add it again in Settings → Accounts.';
+  if (e instanceof Anthropic.AuthenticationError) return 'Your Claude key does not work. Add it again: Assistant tile → Model and keys.';
   if (e instanceof Anthropic.PermissionDeniedError) return 'This key has no access to Claude Opus 5.5.';
   if (e instanceof Anthropic.RateLimitError) return 'Too many requests at once. Try again in a minute.';
   if (e instanceof Anthropic.APIConnectionError) return 'No connection to Claude. Check the internet and try again.';
@@ -146,21 +181,52 @@ const aiUst = () => { try { return Object.assign({ provider: 'claude' }, JSON.pa
 const aiZapisz = o => { try { fs.writeFileSync(aiPath(), JSON.stringify(Object.assign(aiUst(), o)), { mode: 0o600 }); } catch (e) {} };
 const kluczAI = p => p === 'claude' ? wczytajKlucz() : (() => { try { return safeStorage.decryptString(fs.readFileSync(path.join(app.getPath('userData'), p + '-key.bin'))); } catch (e) { return null; } })();
 async function lokalnyDziala(){ try { const r = await net.fetch('http://127.0.0.1:11434/api/tags'); if (!r.ok) return { ok: false }; const j = await r.json(); return { ok: true, modele: (j.models || []).map(x => x.name) }; } catch (e) { return { ok: false }; } }
+/* 3.12: the local model is the one chosen in Model and keys; if that one is not downloaded, llama3.2, else the first model Ollama has */
+async function modelLokalny(){ const u = aiUst(), l = await lokalnyDziala(); if (!l.ok || !l.modele.length) return u.localModel || AI.local.model;
+  const ma = m => m && l.modele.find(x => x === m || x.startsWith(m + ':')); return ma(u.localModel) || ma(AI.local.model) || l.modele[0]; }
 async function gotowy(p){ if (p === 'local') { const l = await lokalnyDziala(); return l.ok && l.modele.length > 0; } return !!kluczAI(p); }
 ipcMain.handle('claude:status', async () => { const u = aiUst(), p = u.provider;
   const stan = { claude: !!wczytajKlucz(), gemini: !!kluczAI('gemini'), openai: !!kluczAI('openai'), local: (await lokalnyDziala()).ok };
-  return { hasKey: await gotowy(p), provider: p, model: p === 'claude' ? CLAUDE_MODEL : (u[p + 'Model'] || AI[p].model), providers: stan }; });
+  return { hasKey: await gotowy(p), provider: p, model: p === 'claude' ? CLAUDE_MODEL : p === 'local' ? await modelLokalny() : (u[p + 'Model'] || AI[p].model), providers: stan }; });
 ipcMain.handle('ai:setProvider', async (e, p) => { if (!['claude', 'gemini', 'openai', 'local'].includes(p)) return { ok: false }; aiZapisz({ provider: p }); rozmowa = []; rozmowaOAI = []; return { ok: true, provider: p, ready: await gotowy(p) }; });
 ipcMain.handle('ai:setKey', async (e, p, klucz) => {
   if (!AI[p] || !AI[p].klucz) return { ok: false, error: 'This model needs no key.' };
   klucz = String(klucz || '').trim(); if (!klucz) return { ok: false, error: 'The key is empty.' };
-  try { const r = await net.fetch(AI[p].base + '/models', { headers: { Authorization: 'Bearer ' + klucz } }); if (r.status === 401 || r.status === 403) return { ok: false, error: 'This key was not accepted. Check that you copied all of it.' }; if (!r.ok) return { ok: false, error: AI[p].nazwa + ' did not answer (' + r.status + '). Try again later.' }; }
+  try { const r = await net.fetch(AI[p].base + '/models', { headers: { Authorization: 'Bearer ' + klucz } }); if (r.status === 401 || r.status === 403 || (p === 'gemini' && r.status === 400)) return { ok: false, error: 'This key was not accepted. Check that you copied all of it.' };   /* 3.12: Gemini says 400 for a wrong key */ if (!r.ok) return { ok: false, error: AI[p].nazwa + ' did not answer (' + r.status + '). Try again later.' }; }
   catch (err) { return { ok: false, error: 'No connection. Check the internet and try again.' }; }
   fs.writeFileSync(path.join(app.getPath('userData'), p + '-key.bin'), safeStorage.encryptString(klucz), { mode: 0o600 });
   return { ok: true };
 });
 ipcMain.handle('ai:removeKey', (e, p) => { if (!AI[p]) return { ok: false }; try { fs.unlinkSync(path.join(app.getPath('userData'), p + '-key.bin')); } catch (err) {} return { ok: true }; });
-ipcMain.handle('ai:local', async () => lokalnyDziala());
+ipcMain.handle('ai:local', async () => { const l = await lokalnyDziala(); return Object.assign(l, { wybrany: l.ok ? await modelLokalny() : '' }); });
+ipcMain.handle('ai:setModel', async (e, p, m) => { if (p !== 'local') return { ok: false }; const l = await lokalnyDziala(); if (!l.ok || !l.modele.includes(m)) return { ok: false }; aiZapisz({ localModel: m }); rozmowaOAI = []; return { ok: true, model: m }; });
+/* 3.12: "Send a test message" – one tiny question to the chosen model, no tools, nothing from her lists; the answer and plain-word errors in EN/PL/UK */
+ipcMain.handle('ai:test', async (e, p, j) => {
+  const T = (en, pl, uk) => T3(j, en, pl, uk), t0 = Date.now(), PYT = 'Reply with one short friendly sentence that says you are ready.';
+  try {
+    if (p === 'claude') {
+      const k = wczytajKlucz(); if (!k) return { ok: false, error: T('Add your Claude key first.', 'Najpierw dodaj klucz Claude’a.', 'Спершу додайте ключ Claude.') };
+      const m = await new Anthropic({ apiKey: k }).messages.create({ model: CLAUDE_MODEL, max_tokens: 60, messages: [{ role: 'user', content: PYT }] });
+      return { ok: true, text: (m.content.find(b => b.type === 'text') || {}).text || 'OK', model: CLAUDE_MODEL, ms: Date.now() - t0 };
+    }
+    const def = AI[p]; if (!def) return { ok: false };
+    let model = aiUst()[p + 'Model'] || def.model, klucz = '';
+    if (p === 'local') { const l = await lokalnyDziala();
+      if (!l.ok) return { ok: false, error: T('Ollama is not running on this computer. Install it from ollama.com and open the Ollama app, then try again.', 'Ollama nie działa na tym komputerze. Zainstaluj ją z ollama.com i otwórz aplikację Ollama, potem spróbuj jeszcze raz.', 'Ollama не працює на цьому комп’ютері. Встановіть її з ollama.com і відкрийте застосунок Ollama, потім спробуйте ще раз.') };
+      if (!l.modele.length) return { ok: false, error: T('Ollama is running, but no model is downloaded yet. In Terminal, once: ollama pull llama3.2', 'Ollama działa, ale nie ma jeszcze pobranego modelu. W Terminalu, raz: ollama pull llama3.2', 'Ollama працює, але модель ще не завантажено. У Терміналі, один раз: ollama pull llama3.2') };
+      model = await modelLokalny(); }
+    else { klucz = kluczAI(p); if (!klucz) return { ok: false, error: T('Add your ' + def.nazwa + ' key first.', 'Najpierw dodaj klucz ' + def.nazwa + '.', 'Спершу додайте ключ ' + def.nazwa + '.') }; }
+    const r = await net.fetch(def.base + '/chat/completions', { method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json' }, klucz ? { Authorization: 'Bearer ' + klucz } : {}), body: JSON.stringify({ model, messages: [{ role: 'user', content: PYT }], max_tokens: 60 }) });
+    if (r.status === 401 || r.status === 403 || (p === 'gemini' && r.status === 400)) return { ok: false, error: T('The key does not work. Paste it again (all of it) and save.', 'Klucz nie działa. Wklej go jeszcze raz (cały) i zapisz.', 'Ключ не працює. Вставте його ще раз (повністю) і збережіть.') };
+    if (r.status === 429) return { ok: false, error: T('Too many requests, or the free limit for today is used up. Try again later.', 'Za dużo zapytań albo dzisiejszy darmowy limit się skończył. Spróbuj później.', 'Забагато запитів або безкоштовний ліміт на сьогодні вичерпано. Спробуйте пізніше.') };
+    if (!r.ok) return { ok: false, error: T(def.nazwa + ' could not answer right now (' + r.status + '). Try again in a moment.', def.nazwa + ' nie może teraz odpowiedzieć (' + r.status + '). Spróbuj za chwilę.', def.nazwa + ' зараз не може відповісти (' + r.status + '). Спробуйте за хвилину.') };
+    const x = await r.json(), msg = x.choices && x.choices[0] && x.choices[0].message;
+    return { ok: true, text: (msg && msg.content) || 'OK', model, ms: Date.now() - t0 };
+  } catch (err) {
+    if (err instanceof Anthropic.AuthenticationError) return { ok: false, error: T('The key does not work. Paste it again (all of it) and save.', 'Klucz nie działa. Wklej go jeszcze raz (cały) i zapisz.', 'Ключ не працює. Вставте його ще раз (повністю) і збережіть.') };
+    return { ok: false, error: T('No connection. Check the internet and try again.', 'Brak połączenia. Sprawdź internet i spróbuj jeszcze raz.', 'Немає з’єднання. Перевірте інтернет і спробуйте ще раз.') };
+  }
+});
 ipcMain.handle('claude:setKey', async (e, klucz) => {
   klucz = String(klucz || '').trim(); if (!klucz) return { ok: false, error: 'The key is empty.' };
   try { await new Anthropic({ apiKey: klucz }).models.retrieve(CLAUDE_MODEL); }
@@ -200,7 +266,7 @@ const NARZEDZIA = [
       value: { type: 'string', description: 'theme: day | night | auto (follows the time of day). palette: neapolitan (blue and cool browns, butterfly wing by day, horse coats at night) | stone (violet-grey stone). language: en | pl | uk (TO reloads in that language after your answer). ukrainian_typing: on | off (their keys type Ukrainian letters). text_size: normal | larger | largest. font: elegant | simple | very_readable. brightness: full | dimmed | strongly_dimmed. glass: none | light | medium | strong | glass. background_pattern: on | off. list_density: comfortable | compact. area_dots: show | hide. notifications: all | urgent_only | muted. home_layout: the three home blocks in order, comma-separated, from day_bar, day_plan and areas, for example "areas,day_plan,day_bar".' } },
     ['setting', 'value']),
   T('open_view', 'Show them a part of TO. Call this when they ask to open, show or go to something.',
-    { view: { type: 'string', enum: ['home', 'university', 'work', 'messages', 'calendar', 'settings', 'archive', 'notifications', 'accounts'] },
+    { view: { type: 'string', enum: ['home', 'university', 'work', 'messages', 'calendar', 'settings', 'archive', 'notifications', 'accounts', 'tutorials', 'model', 'moodle', 'gmail', 'apps'] },
       tab: { type: 'string', enum: ['tasks_found', 'projects', 'deadlines', 'courses', 'moodle_messages', 'platforms', 'jobs', 'closed', 'mail', 'other'], description: 'Optional tab: tasks_found, projects, deadlines, courses and moodle_messages are in university; platforms, jobs and closed in work; mail and other in messages.' },
       date: Object.assign({}, DZIEN, { description: 'Optional day to show in the calendar, YYYY-MM-DD.' }) }, ['view']),
   T('open_task', 'Open the details of one task: notes, links, date and buttons.', { task_id: ID_ZAD }, ['task_id']),
@@ -256,8 +322,8 @@ const PRZERWANE = new Error('stopped');
 const narzOAI = () => NARZEDZIA.map(t => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.input_schema } }));
 async function turaOAI(e, p, text, context){
   const wyslij = d => { if (!e.sender.isDestroyed()) e.sender.send('claude:event', d); };
-  const u = aiUst(), def = AI[p], model = u[p + 'Model'] || def.model, klucz = def.klucz ? kluczAI(p) : '';
-  if (p === 'local') { const l = await lokalnyDziala(); if (!l.ok) return { ok: false, error: 'The local model is not running. Install Ollama and start it (see Apps → Local model).' }; if (!l.modele.some(x => x.startsWith(model))) return { ok: false, error: 'The local model “' + model + '” is not downloaded yet. In Terminal: ollama pull ' + model }; }
+  const u = aiUst(), def = AI[p], model = p === 'local' ? await modelLokalny() : (u[p + 'Model'] || def.model), klucz = def.klucz ? kluczAI(p) : '';
+  if (p === 'local') { const l = await lokalnyDziala(); if (!l.ok) return { ok: false, error: 'The local model is not running. Open the Ollama app (see Assistant tile → Model and keys).' }; if (!l.modele.length) return { ok: false, error: 'No local model is downloaded yet. In Terminal: ollama pull llama3.2' }; }
   const rozm = rozmowaOAI, start = rozm.length;
   rozm.push({ role: 'user', content: '<context>\n' + String(context || '') + '\n</context>\n\n' + String(text || '') });
   trwaTura = true; przerwij = false;
@@ -269,7 +335,7 @@ async function turaOAI(e, p, text, context){
         const r = await net.fetch(def.base + '/chat/completions', { method: 'POST', signal: oaiStop.signal, headers: Object.assign({ 'Content-Type': 'application/json' }, klucz ? { Authorization: 'Bearer ' + klucz } : {}),
           body: JSON.stringify({ model, messages: [{ role: 'system', content: SYSTEM }].concat(rozm), tools: narzOAI(), tool_choice: 'auto' }) });
         oaiStop = null;
-        if (r.status === 401 || r.status === 403) throw new Error('Your ' + def.nazwa + ' key does not work. Add it again in Apps.');
+        if (r.status === 401 || r.status === 403 || (p === 'gemini' && r.status === 400)) throw new Error('Your ' + def.nazwa + ' key does not work. Add it again: Assistant tile → Model and keys.');
         if (r.status === 429) throw new Error(def.nazwa + ': too many requests or the free limit for today is used up. Try again later.');
         if (!r.ok) throw new Error(def.nazwa + ' could not answer right now (' + r.status + ').');
         const j = await r.json(), msg = j.choices && j.choices[0] && j.choices[0].message;
@@ -471,19 +537,22 @@ const { simpleParser } = require('mailparser');
 const gmailPath = () => path.join(app.getPath('userData'), 'gmail.bin');
 const wczytajGmail = () => { try { return JSON.parse(safeStorage.decryptString(fs.readFileSync(gmailPath()))); } catch (e) { return null; } };
 const gmailKlient = d => { const c = new ImapFlow({ host: 'imap.gmail.com', port: 993, secure: true, auth: { user: d.user, pass: d.pass }, logger: false, disableAutoIdle: true }); c.on('error', () => {}); return c; };
-function bladGmail(err) {
-  if (err && err.authenticationFailed) return 'Gmail did not accept this address and app password. Check both, or create a new app password.';
-  if (err && /ENOTFOUND|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ECONNRESET|ENETUNREACH/.test(String(err.code || ''))) return 'No connection to Gmail. Check the internet and try again.';
-  return 'Gmail did not answer. Try again in a moment.';
+function bladGmail(err, j) {   // 3.12: EN/PL/UK
+  const T = (en, pl, uk) => T3(j, en, pl, uk), txt = String((err && (err.responseText || err.response || err.message)) || '');
+  if (/application-specific password required/i.test(txt)) return T('Google wants an app password, not your normal password. Create one in App passwords (step 2) and paste its 16 letters.', 'Google chce hasła aplikacji, nie zwykłego hasła. Utwórz je w Hasłach aplikacji (krok 2) i wklej 16 liter.', 'Google потребує пароль застосунку, а не звичайний пароль. Створіть його в Паролях застосунків (крок 2) і вставте 16 літер.');
+  if (/web login required|please log in via your web browser/i.test(txt)) return T('Google blocked this sign-in for safety. Open Gmail in your browser once, confirm it is you, then press Connect again.', 'Google zablokował to logowanie dla bezpieczeństwa. Otwórz raz Gmaila w przeglądarce, potwierdź, że to Ty, i naciśnij Połącz jeszcze raz.', 'Google заблокував цей вхід із міркувань безпеки. Відкрийте Gmail у браузері, підтвердьте, що це ви, і знову натисніть Підключити.');
+  if (err && err.authenticationFailed) return T('Gmail did not accept this address and app password. Check the address, or create a new app password and paste it again.', 'Gmail nie przyjął tego adresu i hasła aplikacji. Sprawdź adres albo utwórz nowe hasło aplikacji i wklej je jeszcze raz.', 'Gmail не прийняв цю адресу й пароль застосунку. Перевірте адресу або створіть новий пароль застосунку й вставте його ще раз.');
+  if (err && /ENOTFOUND|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ECONNRESET|ENETUNREACH/.test(String(err.code || ''))) return T('No connection to Gmail. Check the internet and try again.', 'Brak połączenia z Gmailem. Sprawdź internet i spróbuj jeszcze raz.', 'Немає з’єднання з Gmail. Перевірте інтернет і спробуйте ще раз.');
+  return T('Gmail did not answer. Try again in a moment.', 'Gmail nie odpowiada. Spróbuj za chwilę.', 'Gmail не відповідає. Спробуйте за хвилину.');
 }
 ipcMain.handle('gmail:status', () => { const d = wczytajGmail(); return { connected: !!d, user: d ? d.user : '' }; });
-ipcMain.handle('gmail:connect', async (e, { user, pass } = {}) => {
+ipcMain.handle('gmail:connect', async (e, { user, pass, j } = {}) => {
   user = String(user || '').trim(); pass = String(pass || '').replace(/\s+/g, '');   // Google pokazuje hasło aplikacji w czterech grupach ze spacjami
-  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(user)) return { ok: false, error: 'Type your full Gmail address.' };
-  if (pass.length !== 16) return { ok: false, error: 'An app password has 16 letters. Paste all of it.' };
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(user)) return { ok: false, error: T3(j, 'Type your full Gmail address (with @gmail.com).', 'Wpisz pełny adres Gmail (z @gmail.com).', 'Введіть повну адресу Gmail (з @gmail.com).') };
+  if (pass.length !== 16) return { ok: false, error: T3(j, 'An app password has 16 letters. Paste all of it.', 'Hasło aplikacji ma 16 liter. Wklej je całe.', 'Пароль застосунку має 16 літер. Вставте його повністю.') };
   const c = gmailKlient({ user, pass });
   try { await c.connect(); await c.logout(); }
-  catch (err) { try { c.close(); } catch (e2) {} return { ok: false, error: bladGmail(err) }; }
+  catch (err) { try { c.close(); } catch (e2) {} return { ok: false, error: bladGmail(err, j) }; }
   fs.writeFileSync(gmailPath(), safeStorage.encryptString(JSON.stringify({ user, pass })), { mode: 0o600 });
   return { ok: true, user };
 });
@@ -517,6 +586,153 @@ ipcMain.handle('gmail:sync', async (e, { ile } = {}) => {
     return { ok: false, error: err && err.authenticationFailed ? 'auth' : 'error', message: bladGmail(err) };
   }
 });
+/* 3.12 krok 5: alerty o pracy z Gmaila (tylko odczyt). Szuka maili z portali pracy z ostatnich 30 dni i wyciąga z nich linki do ofert */
+const PORTALE = [['LinkedIn', 'linkedin.com'], ['Pracuj.pl', 'pracuj.pl'], ['JustJoin.it', 'justjoin.it'], ['Rocket Jobs', 'rocketjobs.pl'], ['OLX', 'olx.pl'], ['Indeed', 'indeed.com'],
+  ['No Fluff Jobs', 'nofluffjobs.com'], ['theprotocol.it', 'theprotocol.it'], ['Bulldogjob', 'bulldogjob.pl'], ['Glassdoor', 'glassdoor.com'], ['Welcome to the Jungle', 'welcometothejungle.com']];
+const ALERT_OD = ['jobalerts-noreply@linkedin.com', 'jobs-listings@linkedin.com', 'jobs-noreply@linkedin.com', 'pracuj.pl', 'justjoin.it', 'rocketjobs.pl', 'olx.pl', 'indeed.com', 'nofluffjobs.com', 'theprotocol.it', 'bulldogjob.pl', 'glassdoor.com', 'welcometothejungle.com'];
+function ofertyZMaila(html, portal){
+  const wynik = [], byly = new Set(), dom = portal[1].split('.')[0];
+  const re = /<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi; let m;
+  while ((m = re.exec(html)) && wynik.length < 25) {
+    let url = m[1].replace(/&amp;/g, '&'); const tekst = czysty(m[2]).replace(/\s+/g, ' ').trim();
+    if (!/^https:\/\//i.test(url) || tekst.length < 6 || tekst.length > 140) continue;
+    let host = ''; try { host = new URL(url).hostname; } catch (e) { continue; }
+    if (!host.includes(dom)) continue;
+    if (/unsubscribe|wypisz|settings|ustawienia|preferences|privacy|help|pomoc|profile|login|zaloguj|app store|google play|see all|zobacz wszystkie|view all/i.test(tekst + ' ' + url)) continue;
+    const li = url.match(/linkedin\.com\/(?:comm\/)?jobs\/view\/(\d+)/); if (portal[0] === 'LinkedIn') { if (!li) continue; url = 'https://www.linkedin.com/jobs/view/' + li[1] + '/'; }
+    else if (!/job|praca|oferta|offer|ogloszeni|vacanc|clk|click|track|redirect|rc\/|\/o\//i.test(url)) continue;
+    const klucz = tekst.toLowerCase(); if (byly.has(klucz) || byly.has(url)) continue; byly.add(klucz); byly.add(url);
+    wynik.push({ title: tekst, url });
+  }
+  return wynik;
+}
+ipcMain.handle('gmail:alerty', async () => {
+  const d = wczytajGmail(); if (!d) return { ok: false, error: 'not-connected' };
+  const c = gmailKlient(d);
+  try {
+    await c.connect(); await c.mailboxOpen('INBOX', { readOnly: true });
+    const od = new Date(Date.now() - 30 * 864e5);
+    let uidy = await c.search({ since: od, or: ALERT_OD.map(f => ({ from: f })) }, { uid: true }) || [];
+    uidy = uidy.sort((a, b) => b - a).slice(0, 40);
+    const lista = [];
+    if (uidy.length) for await (const m of c.fetch(uidy, { uid: true, envelope: true, internalDate: true, threadId: true, source: { maxLength: 400000 } }, { uid: true })) {
+      const env = m.envelope || {}, nad = ((env.from || [])[0] || {}).address || '';
+      const portal = PORTALE.find(p => nad.toLowerCase().endsWith(p[1]) || nad.toLowerCase().includes('@' + p[1]) || nad.toLowerCase().includes('.' + p[1])); if (!portal) continue;
+      let html = ''; try { const p = await simpleParser(m.source || Buffer.alloc(0)); html = String(p.html || p.textAsHtml || ''); } catch (err) {}
+      let watek = ''; try { watek = m.threadId ? BigInt(m.threadId).toString(16) : ''; } catch (err) {}
+      lista.push({ uid: m.uid, site: portal[0], subject: env.subject || '', date: new Date(env.date || m.internalDate || Date.now()).getTime() || Date.now(), thread: watek, offers: ofertyZMaila(html, portal) });
+    }
+    await c.logout();
+    lista.sort((a, b) => b.date - a.date);
+    return { ok: true, checkedAt: Date.now(), alerts: lista };
+  } catch (err) {
+    try { c.close(); } catch (e2) {}
+    return { ok: false, error: err && err.authenticationFailed ? 'auth' : 'error', message: bladGmail(err) };
+  }
+});
+/* 3.12 krok 6: kalendarze z linku .ics (tylko odczyt). Linki są prywatne (kto ma link, widzi kalendarz), więc leżą zaszyfrowane
+   w Pęku kluczy, jak klucze i hasła. Własny parser: wydarzenia, powtarzanie (RRULE), wyjątki (EXDATE), przeniesione terminy (RECURRENCE-ID), strefy czasowe */
+const kalPath = () => path.join(app.getPath('userData'), 'kalendarze.bin');
+const wczytajKal = () => { try { return JSON.parse(safeStorage.decryptString(fs.readFileSync(kalPath()))) || []; } catch (e) { return []; } };
+const zapiszKal = l => fs.writeFileSync(kalPath(), safeStorage.encryptString(JSON.stringify(l)), { mode: 0o600 });
+function icsAdres(u) { u = String(u || '').trim().replace(/^webcals?:\/\//i, 'https://'); if (/^http:\/\//i.test(u)) u = 'https://' + u.slice(7); if (!/^https:\/\//i.test(u)) u = 'https://' + u; try { const x = new URL(u); return x.protocol === 'https:' && x.hostname.includes('.') ? x.toString() : null; } catch (e) { return null; } }
+async function icsPobierz(url) {
+  const ac = new AbortController(), t = setTimeout(() => ac.abort(), 20000);
+  try { const r = await net.fetch(url, { signal: ac.signal, headers: { 'User-Agent': 'TO-Task-Organizer' } }); if (!r.ok) return { blad: r.status };
+    const txt = await r.text(); if (txt.length > 8e6) return { blad: 'big' }; if (!/BEGIN:VCALENDAR/i.test(txt)) return { blad: 'not-ics' }; return { txt };
+  } catch (e) { return { blad: 'net' }; } finally { clearTimeout(t); }
+}
+function wallUtc(y, mo, d, h, mi, s, tz) {   // czas „na zegarze” w strefie tz → ms UTC
+  let g = Date.UTC(y, mo - 1, d, h, mi, s); if (!tz) return g;
+  try { const f = new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    for (let i = 0; i < 2; i++) { const p = Object.fromEntries(f.formatToParts(new Date(g)).map(x => [x.type, x.value])); const jako = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute, +p.second); g += Date.UTC(y, mo - 1, d, h, mi, s) - jako; }
+  } catch (e) {} return g;
+}
+const TZ_WIN = { 'Central European Standard Time': 'Europe/Warsaw', 'Central Europe Standard Time': 'Europe/Warsaw', 'W. Europe Standard Time': 'Europe/Berlin', 'GMT Standard Time': 'Europe/London', 'FLE Standard Time': 'Europe/Kiev', 'Pacific Standard Time': 'America/Los_Angeles', 'Eastern Standard Time': 'America/New_York', 'UTC': 'UTC' };
+function icsCzas(v, par) {   // → {y,mo,d,h,mi,s,tz,dzien}
+  const m = String(v).match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?(Z)?)?/); if (!m) return null;
+  let tz = m[7] ? 'UTC' : (par.TZID || '').replace(/^"|"$/g, '') || 'Europe/Warsaw'; tz = TZ_WIN[tz] || tz.replace(/^\/[^/]+\/[^/]+\//, '');
+  try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); } catch (e) { tz = 'Europe/Warsaw'; }
+  return { y: +m[1], mo: +m[2], d: +m[3], h: +(m[4] || 0), mi: +(m[5] || 0), s: +(m[6] || 0), tz, dzien: !m[4] || par.VALUE === 'DATE' };
+}
+const czasMs = c => c.dzien ? wallUtc(c.y, c.mo, c.d, 0, 0, 0, 'Europe/Warsaw') : wallUtc(c.y, c.mo, c.d, c.h, c.mi, c.s, c.tz);
+function icsParsuj(txt) {
+  const linie = txt.replace(/\r\n[ \t]/g, '').replace(/\n[ \t]/g, '').split(/\r?\n/), wyd = []; let cur = null, gl = 0, nazwa = '';
+  const tekst = v => v.replace(/\\n/gi, ' ').replace(/\\([,;\\])/g, '$1').trim();
+  for (const l of linie) {
+    if (/^BEGIN:VEVENT/i.test(l)) { cur = { ex: [] }; continue; } if (/^END:VEVENT/i.test(l)) { if (cur && cur.start) wyd.push(cur); cur = null; continue; }
+    if (/^BEGIN:/i.test(l)) { if (cur) gl++; continue; } if (/^END:/i.test(l)) { if (cur && gl) gl--; continue; }
+    const i = l.indexOf(':'); if (i < 0) continue; const lewa = l.slice(0, i), v = l.slice(i + 1), [klucz, ...ps] = lewa.split(';'), K = klucz.toUpperCase();
+    const par = Object.fromEntries(ps.map(p => { const j = p.indexOf('='); return [p.slice(0, j).toUpperCase(), p.slice(j + 1)]; }));
+    if (!cur) { if (K === 'X-WR-CALNAME') nazwa = tekst(v); continue; } if (gl) continue;
+    if (K === 'SUMMARY') cur.title = tekst(v); else if (K === 'LOCATION') cur.loc = tekst(v); else if (K === 'UID') cur.uid = v.trim();
+    else if (K === 'DTSTART') cur.start = icsCzas(v, par); else if (K === 'DTEND') cur.end = icsCzas(v, par); else if (K === 'DURATION') cur.dur = v.trim();
+    else if (K === 'RRULE') cur.rrule = Object.fromEntries(v.split(';').map(x => x.split('=')).map(([a, b]) => [a.toUpperCase(), b]));
+    else if (K === 'EXDATE') v.split(',').forEach(x => { const c = icsCzas(x, par); if (c) cur.ex.push(czasMs(c)); });
+    else if (K === 'RECURRENCE-ID') { const c = icsCzas(v, par); if (c) cur.rid = czasMs(c); } else if (K === 'STATUS') cur.status = v.trim().toUpperCase();
+  }
+  return { nazwa, wyd };
+}
+function czasTrwania(e) {
+  if (e.end) return czasMs(e.end) - czasMs(e.start);
+  const m = String(e.dur || '').match(/^P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?/); if (m) return (((+m[1] || 0) * 7 + (+m[2] || 0)) * 86400 + (+m[3] || 0) * 3600 + (+m[4] || 0) * 60 + (+m[5] || 0)) * 1000;
+  return e.start.dzien ? 864e5 : 0;
+}
+const DNI = { SU: 0, MO: 1, TU: 2, WE: 3, TH: 4, FR: 5, SA: 6 };
+function wystapienia(e, od, doo) {   // starty (ms) w oknie [od, doo)
+  const s = e.start, s0 = czasMs(s), out = []; if (!e.rrule) return s0 < doo && s0 + Math.max(czasTrwania(e), 1) > od ? [s0] : [];
+  const r = e.rrule, f = r.FREQ, iv = Math.max(1, +r.INTERVAL || 1), ile = +r.COUNT || 0; let until = Infinity;
+  if (r.UNTIL) { const c = icsCzas(r.UNTIL, {}); if (c) until = c.dzien ? wallUtc(c.y, c.mo, c.d, 23, 59, 59, 'Europe/Warsaw') : czasMs(c); }
+  const byday = (r.BYDAY || '').split(',').filter(Boolean).map(x => DNI[x.slice(-2)]).filter(x => x !== undefined);
+  const zDnia = (y, mo, d) => s.dzien ? wallUtc(y, mo, d, 0, 0, 0, 'Europe/Warsaw') : wallUtc(y, mo, d, s.h, s.mi, s.s, s.tz);
+  const baza = Date.UTC(s.y, s.mo - 1, s.d); let n = 0;
+  const dodaj = t => { if (t < s0 || t > until) return false; n++; if (ile && n > ile) return true; if (t < doo && t + Math.max(czasTrwania(e), 1) > od && !e.ex.includes(t)) out.push(t); return false; };
+  for (let k = 0; k < 3000; k++) {
+    let dni = [];
+    if (f === 'DAILY') dni = [baza + k * iv * 864e5];
+    else if (f === 'WEEKLY') { const pon = baza - ((new Date(baza).getUTCDay() + 6) % 7) * 864e5 + k * iv * 7 * 864e5; dni = (byday.length ? byday : [new Date(baza).getUTCDay()]).map(w => pon + ((w + 6) % 7) * 864e5).sort((a, b) => a - b); }
+    else if (f === 'MONTHLY') { const dt = new Date(Date.UTC(s.y, s.mo - 1 + k * iv, 1)); if (s.d <= new Date(Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth() + 1, 0)).getUTCDate()) dni = [Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth(), s.d)]; }
+    else if (f === 'YEARLY') { const y = s.y + k * iv, dt = Date.UTC(y, s.mo - 1, s.d); if (new Date(dt).getUTCMonth() === s.mo - 1) dni = [dt]; }
+    else break;
+    let stop = false;
+    for (const d of dni) { const D = new Date(d), t = zDnia(D.getUTCFullYear(), D.getUTCMonth() + 1, D.getUTCDate()); if (t > until || t >= doo + 864e5 * 400) { stop = true; break; } if (dodaj(t)) { stop = true; break; } }
+    if (stop || (dni.length && zDnia(new Date(dni[0]).getUTCFullYear(), new Date(dni[0]).getUTCMonth() + 1, new Date(dni[0]).getUTCDate()) >= doo && !ile)) break;
+  }
+  return out;
+}
+function icsWydarzenia(txt, od, doo, kal) {
+  const { wyd } = icsParsuj(txt), przen = new Map(), out = [];
+  wyd.filter(e => e.rid).forEach(e => przen.set(e.uid + '|' + e.rid, e));
+  for (const e of wyd) {
+    if (e.status === 'CANCELLED' && !e.rid) continue; const dl = czasTrwania(e);
+    for (const t of wystapienia(e.rid ? Object.assign({}, e, { rrule: null }) : e, od, doo)) {
+      if (!e.rid && przen.has(e.uid + '|' + t)) continue; if (e.status === 'CANCELLED') continue;
+      out.push({ cal: kal.id, calName: kal.name, title: e.title || '(no title)', loc: e.loc || '', start: t, end: t + dl, allDay: !!e.start.dzien });
+    }
+    if (out.length > 3000) break;
+  }
+  return out.sort((a, b) => a.start - b.start);
+}
+const icsBlad = (b, j) => b === 'not-ics' ? T3(j, 'This link does not give a calendar (.ics). Copy the link marked iCal / .ics / ICS, not the normal page address.', 'Ten link nie daje kalendarza (.ics). Skopiuj link oznaczony iCal / .ics / ICS, a nie zwykły adres strony.', 'Це посилання не дає календаря (.ics). Скопіюйте посилання з позначкою iCal / .ics / ICS, а не звичайну адресу сторінки.')
+  : b === 404 || b === 410 ? T3(j, 'The calendar was not found at this link (it may have been reset). Copy the link again.', 'Pod tym linkiem nie ma kalendarza (mógł zostać zresetowany). Skopiuj link jeszcze raz.', 'За цим посиланням календаря немає (його могли скинути). Скопіюйте посилання ще раз.')
+  : b === 401 || b === 403 ? T3(j, 'The calendar refused access. Use the secret or published link (iCal), not the address you see when signed in.', 'Kalendarz odmówił dostępu. Użyj tajnego albo opublikowanego linku (iCal), a nie adresu, który widzisz po zalogowaniu.', 'Календар відмовив у доступі. Використайте секретне або опубліковане посилання (iCal), а не адресу після входу.')
+  : b === 'big' ? T3(j, 'This calendar is too big (over 8 MB).', 'Ten kalendarz jest za duży (ponad 8 MB).', 'Цей календар завеликий (понад 8 МБ).')
+  : T3(j, 'TO could not download the calendar. Check the internet connection and the link.', 'TO nie mogło pobrać kalendarza. Sprawdź internet i link.', 'TO не змогло завантажити календар. Перевірте інтернет і посилання.');
+ipcMain.handle('ics:list', () => wczytajKal().map(k => ({ id: k.id, name: k.name, host: (() => { try { return new URL(k.url).hostname; } catch (e) { return ''; } })() })));
+ipcMain.handle('ics:add', async (e, { url, name, j } = {}) => {
+  const u = icsAdres(url); if (!u) return { ok: false, error: T3(j, 'This is not a calendar link. It usually starts with https:// or webcal://', 'To nie jest link do kalendarza. Zwykle zaczyna się od https:// albo webcal://', 'Це не посилання на календар. Зазвичай воно починається з https:// або webcal://') };
+  const l = wczytajKal(); if (l.length >= 8) return { ok: false, error: T3(j, 'TO keeps up to 8 calendars.', 'TO trzyma do 8 kalendarzy.', 'TO зберігає до 8 календарів.') };
+  if (l.some(k => k.url === u)) return { ok: false, error: T3(j, 'This calendar is already added.', 'Ten kalendarz jest już dodany.', 'Цей календар уже додано.') };
+  const r = await icsPobierz(u); if (r.blad) return { ok: false, error: icsBlad(r.blad, j) };
+  const p = icsParsuj(r.txt), k = { id: Date.now().toString(36), name: String(name || '').trim().slice(0, 60) || p.nazwa || new URL(u).hostname, url: u };
+  l.push(k); zapiszKal(l); return { ok: true, id: k.id, name: k.name, count: p.wyd.length };
+});
+ipcMain.handle('ics:remove', (e, id) => { zapiszKal(wczytajKal().filter(k => k.id !== id)); return { ok: true }; });
+ipcMain.handle('ics:events', async (e, { j } = {}) => {
+  const l = wczytajKal(), od = Date.now() - 31 * 864e5, doo = Date.now() + 120 * 864e5, wynik = [], bledy = [];
+  await Promise.all(l.map(async k => { const r = await icsPobierz(k.url); if (r.blad) { bledy.push({ id: k.id, name: k.name, error: icsBlad(r.blad, j) }); return; } try { wynik.push(...icsWydarzenia(r.txt, od, doo, k)); } catch (err) { bledy.push({ id: k.id, name: k.name, error: 'parse' }); } }));
+  return { ok: true, syncedAt: Date.now(), events: wynik.sort((a, b) => a.start - b.start), errors: bledy };
+});
 ipcMain.handle('gmail:open', (e, { thread } = {}) => {   // wątek w Gmailu w przeglądarce, na Twoim koncie (authuser wybiera właściwe konto)
   const d = wczytajGmail(); if (!d) return { ok: false };
   shell.openExternal('https://mail.google.com/mail/?authuser=' + encodeURIComponent(d.user) + (/^[0-9a-f]{6,20}$/i.test(String(thread || '')) ? '#all/' + thread : '#inbox'));
@@ -533,6 +749,22 @@ const SAFARI_OBOK = ['on run argv', 'set u to item 1 of argv',
 const SAFARI_UKLAD = ['on run argv', 'set b to {(item 1 of argv) as integer, (item 2 of argv) as integer, (item 3 of argv) as integer, (item 4 of argv) as integer}',
   'delay 0.8', 'tell application "Safari"', 'activate', 'set bounds of front window to b', 'end tell', 'return "arranged"', 'end run'];
 const PLIKI_DO_SAFARI = /\.(pdf|html?|txt|png|jpe?g|gif|webp|svg)$/i;
+/* 3.12: a sign-in or key page opened inside TO (Tutorials): its own window and storage, https only, no access to TO; links stay in it.
+   Google pages are opened in the browser by the page itself, because Google allows signing in only in a real browser. */
+let oknoWeb = null;
+ipcMain.handle('okno:web', (e, url) => {
+  let u; try { u = new URL(String(url || '')); } catch (err) { return { ok: false }; }
+  if (u.protocol !== 'https:') return { ok: false };
+  if (!oknoWeb || oknoWeb.isDestroyed()) {
+    oknoWeb = new BrowserWindow({ parent: win || undefined, width: 980, height: 820, title: 'TO', backgroundColor: '#2A2931', autoHideMenuBar: true,
+      webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false, partition: 'persist:przewodnik' } });
+    oknoWeb.webContents.setWindowOpenHandler(({ url: n }) => { if (/^https:\/\//.test(n)) oknoWeb.loadURL(n); return { action: 'deny' }; });
+    oknoWeb.webContents.on('will-navigate', (ev, n) => { if (!/^https:\/\//.test(n)) ev.preventDefault(); });
+    oknoWeb.on('page-title-updated', (ev, t) => { ev.preventDefault(); try { oknoWeb.setTitle('TO · ' + t + ' · ' + new URL(oknoWeb.webContents.getURL()).host); } catch (err) {} });
+  }
+  oknoWeb.loadURL(u.href); oknoWeb.show(); oknoWeb.focus();
+  return { ok: true };
+});
 ipcMain.handle('okno:obok', async (e, url) => {
   let u; try { u = new URL(String(url || '')); } catch (err) { return { ok: false, error: 'This link is not valid.' }; }
   let plik = null;

@@ -9,6 +9,7 @@ Your tasks, university, work and messages in one calm place. Everything stays on
 - **Today, in order:** type tasks the way you think (“essay fri 18:00 #uni !”); the most urgent comes first, with the reason; a timeline for every day; smart lists; ⌘K finds anything.
 - **University and projects:** Moodle deadlines and messages, a page per project with its files, an automatic brief, PDF slides presented inside the app.
 - **Your own files:** add PDFs, documents and pictures to projects and to Work → Documents; remove them to the Trash.
+- **Connect your apps:** a step-by-step tutorial for each – the Assistant model, Moodle (browser or username sign-in), Gmail (app password), job alerts read from Gmail with a simple list of your applications, and calendars from any private .ics link (Google, Outlook, iCloud, university timetables). Pick what you want at first run; each lands on Today as a task and ticks itself off once it works.
 - **Assistant:** a free local model (Ollama) or a free Gemini key – or your own Claude or ChatGPT key. Same tools for every model, every change with Undo.
 - **Looks:** liquid glass, day and night, two palettes, three typefaces, English, Polish and Ukrainian, a first-run setup and a short tour.
 

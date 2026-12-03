@@ -6,7 +6,8 @@ contextBridge.exposeInMainWorld('TO', {
     connect: () => ipcRenderer.invoke('moodle:connect'),
     sync: () => ipcRenderer.invoke('moodle:sync'),
     disconnect: () => ipcRenderer.invoke('moodle:disconnect'),
-    setSite: adres => ipcRenderer.invoke('moodle:setSite', adres),   // adres Twojego Moodle (tylko https)
+    setSite: (adres, jezyk) => ipcRenderer.invoke('moodle:setSite', adres, jezyk),   // adres Twojego Moodle; TO najpierw sprawdza, czy to Moodle (3.12)
+    login: (user, pass, jezyk) => ipcRenderer.invoke('moodle:login', { user, pass, j: jezyk }),   // 3.12: Moodle z logowaniem w aplikacji (login i hasło raz; TO trzyma tylko klucz)
     scanTasks: () => ipcRenderer.invoke('moodle:scanTasks'),
     onProgress: cb => { const h = (e, t) => cb(t); ipcRenderer.on('moodle:progress', h); return () => ipcRenderer.removeListener('moodle:progress', h); }
   },
@@ -24,17 +25,27 @@ contextBridge.exposeInMainWorld('TO', {
     setProvider: p => ipcRenderer.invoke('ai:setProvider', p),
     setKey: (p, klucz) => ipcRenderer.invoke('ai:setKey', p, klucz),
     removeKey: p => ipcRenderer.invoke('ai:removeKey', p),
-    local: () => ipcRenderer.invoke('ai:local')
+    local: () => ipcRenderer.invoke('ai:local'),
+    setModel: (p, m) => ipcRenderer.invoke('ai:setModel', p, m),   // 3.12: który model lokalny (Ollama)
+    test: (p, jezyk) => ipcRenderer.invoke('ai:test', p, jezyk)   // 3.12: próbna wiadomość do wybranego modelu
+  },
+  ics: {   // 3.12 krok 6: kalendarze z linku .ics, tylko odczyt; linki zostają w części aplikacji
+    list: () => ipcRenderer.invoke('ics:list'),
+    add: (url, name, j) => ipcRenderer.invoke('ics:add', { url, name, j }),
+    remove: id => ipcRenderer.invoke('ics:remove', id),
+    events: j => ipcRenderer.invoke('ics:events', { j })
   },
   gmail: {   // Gmail tylko do odczytu; hasło aplikacji zostaje w części aplikacji, nie w stronie
     status: () => ipcRenderer.invoke('gmail:status'),
-    connect: (user, pass) => ipcRenderer.invoke('gmail:connect', { user, pass }),
+    connect: (user, pass, j) => ipcRenderer.invoke('gmail:connect', { user, pass, j }),   // 3.12: j = język komunikatów
     disconnect: () => ipcRenderer.invoke('gmail:disconnect'),
     sync: ile => ipcRenderer.invoke('gmail:sync', { ile }),
-    open: thread => ipcRenderer.invoke('gmail:open', { thread })
+    open: thread => ipcRenderer.invoke('gmail:open', { thread }),
+    alerty: () => ipcRenderer.invoke('gmail:alerty')   // 3.12 krok 5: alerty o pracy, tylko odczyt
   },
   ikona: nazwa => ipcRenderer.invoke('ikona:ustaw', nazwa),   // ikona w Docku: kamien | dzien | noc
   okno: {
+    web: url => ipcRenderer.invoke('okno:web', url),   // 3.12: strona logowania / kluczy w oknie TO (Tutoriale)
     obok: url => ipcRenderer.invoke('okno:obok', url)   // tekst w Safari po prawej, TO po lewej
   },
   pliki: {
